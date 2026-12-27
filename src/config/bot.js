@@ -1,4 +1,3 @@
-';
 
 export const botConfig = {
   // =========================
@@ -287,4 +286,3 @@ export const botConfig = {
     fun: true,
     music: true,
   },
-};
