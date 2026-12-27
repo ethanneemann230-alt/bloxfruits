@@ -1,11 +1,15 @@
 import 'dotenv/config';
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
   Client,
   Collection,
-  GatewayIntentBits,
-  SlashCommandBuilder,
   EmbedBuilder,
+  GatewayIntentBits,
   PermissionFlagsBits,
+  SlashCommandBuilder,
 } from 'discord.js';
 import { REST } from '@discordjs/rest';
 import express from 'express';
@@ -27,7 +31,240 @@ import { EXPECTED_SCHEMA_VERSION, EXPECTED_SCHEMA_LABEL } from './config/databas
 
 const POLL_EMOJIS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣'];
 
-const BUILTIN_COMMANDS = [
+const TICKET_IDS = {
+  CREATE: 'ticket_create',
+  CLOSE: 'ticket_close',
+  DELETE: 'ticket_delete',
+};
+
+const ticketPanelCommand = {
+  data: new SlashCommandBuilder()
+    .setName('ticketpanel')
+    .setDescription('Send a ticket panel with a button to open a support ticket')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addStringOption((opt) =>
+      opt
+        .setName('title')
+        .setDescription('Panel embed title')
+        .setRequired(false)
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName('description')
+        .setDescription('Instructions shown on the ticket panel')
+        .setRequired(false)
+    )
+    .addRoleOption((opt) =>
+      opt
+        .setName('support_role')
+        .setDescription('Role that should have access to new tickets')
+        .setRequired(false)
+    )
+    .addChannelOption((opt) =>
+      opt
+        .setName('category')
+        .setDescription('Category channel where new ticket channels are created')
+        .addChannelTypes(ChannelType.GuildCategory)
+        .setRequired(false)
+    ),
+
+  async execute(interaction) {
+    const title = interaction.options.getString('title') || 'Support Tickets';
+    const description =
+      interaction.options.getString('description') ||
+      'Click **Create Ticket** below to open a private channel with our support team.';
+    const supportRole = interaction.options.getRole('support_role');
+    const category = interaction.options.getChannel('category');
+
+    const footerParts = [];
+    if (supportRole) footerParts.push(`support:${supportRole.id}`);
+    if (category) footerParts.push(`cat:${category.id}`);
+
+    const embed = new EmbedBuilder()
+      .setTitle(title)
+      .setDescription(description)
+      .setColor(0x5865f2)
+      .setTimestamp();
+
+    if (footerParts.length > 0) {
+      embed.setFooter({ text: footerParts.join(' | ') });
+    }
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(TICKET_IDS.CREATE)
+        .setLabel('Create Ticket')
+        .setStyle(ButtonStyle.Primary)
+        .setEmoji('🎫')
+    );
+
+    await interaction.reply({ embeds: [embed], components: [row] });
+  },
+};
+
+function parsePanelMeta(message) {
+  const footerText = message?.embeds?.[0]?.footer?.text || '';
+  const supportMatch = footerText.match(/support:(\d{17,20})/);
+  const catMatch = footerText.match(/cat:(\d{17,20})/);
+
+  return {
+    supportRoleId: supportMatch ? supportMatch[1] : null,
+    categoryId: catMatch ? catMatch[1] : null,
+  };
+}
+
+async function handleTicketButton(interaction) {
+  if (!interaction.isButton()) return false;
+
+  const { customId, guild, user, channel } = interaction;
+  if (![TICKET_IDS.CREATE, TICKET_IDS.CLOSE, TICKET_IDS.DELETE].includes(customId)) {
+    return false;
+  }
+
+  if (!guild) {
+    await interaction.reply({
+      content: 'Tickets can only be used inside a server.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  if (customId === TICKET_IDS.CREATE) {
+    await interaction.deferReply({ ephemeral: true });
+
+    const { supportRoleId, categoryId } = parsePanelMeta(interaction.message);
+    const cleanUsername = user.username.toLowerCase().replace(/[^a-z0-9-_]/g, '').slice(0, 16) || 'user';
+    const shortSuffix = user.id.slice(-4);
+    const ticketChannelName = `ticket-${cleanUsername}-${shortSuffix}`;
+
+    const existing = guild.channels.cache.find(
+      (ch) => ch.type === ChannelType.GuildText && ch.name === ticketChannelName
+    );
+    if (existing) {
+      await interaction.editReply({
+        content: `You already have an open ticket: ${existing}.`,
+      });
+      return true;
+    }
+
+    const permissionOverwrites = [
+      {
+        id: guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel],
+      },
+      {
+        id: user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+        ],
+      },
+      {
+        id: guild.members.me.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ManageChannels,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      },
+    ];
+
+    if (supportRoleId) {
+      permissionOverwrites.push({
+        id: supportRoleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      });
+    }
+
+    const ticketChannel = await guild.channels.create({
+      name: ticketChannelName,
+      type: ChannelType.GuildText,
+      parent: categoryId || undefined,
+      topic: `opener:${user.id}`,
+      permissionOverwrites,
+      reason: `Ticket opened by ${user.tag}`,
+    });
+
+    const ticketEmbed = new EmbedBuilder()
+      .setTitle('Ticket Opened')
+      .setDescription(
+        `Welcome ${user}! Describe what you need help with and a team member will respond shortly.\n\nUse **Close Ticket** below when your issue is resolved.`
+      )
+      .setColor(0x57f287)
+      .setTimestamp();
+
+    const closeRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(TICKET_IDS.CLOSE)
+        .setLabel('Close Ticket')
+        .setStyle(ButtonStyle.Danger)
+        .setEmoji('🔒')
+    );
+
+    await ticketChannel.send({
+      content: supportRoleId ? `${user} <@&${supportRoleId}>` : `${user}`,
+      embeds: [ticketEmbed],
+      components: [closeRow],
+    });
+
+    await interaction.editReply({
+      content: `Ticket created: ${ticketChannel}`,
+    });
+    return true;
+  }
+
+  if (customId === TICKET_IDS.CLOSE) {
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      await interaction.reply({ content: 'This button only works inside a ticket channel.', ephemeral: true });
+      return true;
+    }
+
+    const openerMatch = (channel.topic || '').match(/opener:(\d{17,20})/);
+    const openerId = openerMatch ? openerMatch[1] : null;
+
+    if (openerId) {
+      await channel.permissionOverwrites.edit(openerId, {
+        SendMessages: false,
+      }).catch(() => null);
+    }
+
+    const confirmRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(TICKET_IDS.DELETE)
+        .setLabel('Delete Channel')
+        .setStyle(ButtonStyle.Danger)
+        .setEmoji('🗑️')
+    );
+
+    await interaction.reply({
+      content: `🔒 Ticket closed by ${user}. Click **Delete Channel** to permanently remove this channel.`,
+      components: [confirmRow],
+    });
+    return true;
+  }
+
+  if (customId === TICKET_IDS.DELETE) {
+    if (!channel || channel.type !== ChannelType.GuildText) {
+      await interaction.reply({ content: 'This channel cannot be deleted here.', ephemeral: true });
+      return true;
+    }
+
+    await interaction.reply({ content: 'Deleting ticket channel...', ephemeral: true });
+    await channel.delete(`Ticket deleted by ${user.tag}`).catch(() => null);
+    return true;
+  }
+
+  return false;
+}
+
+const BASE_COMMANDS = [
   {
     data: new SlashCommandBuilder()
       .setName('ping')
@@ -38,43 +275,8 @@ const BUILTIN_COMMANDS = [
       const wsPingMs = Math.round(interaction.client.ws.ping);
 
       await interaction.editReply(
-        `Pong! Roundtrip: **${roundtripMs}ms** | WebSocket: **${wsPingMs >= 0 ? `${wsPingMs}ms` : 'N/A'}**`
+        `Pong! Roundtrip: **${roundtripMs}ms** | WebSocket heartbeat: **${wsPingMs >= 0 ? `${wsPingMs}ms` : 'N/A'}**`
       );
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('uptime')
-      .setDescription('Show how long the bot has been online'),
-    async execute(interaction) {
-      const secs = Math.floor(process.uptime());
-      const h = Math.floor(secs / 3600);
-      const m = Math.floor((secs % 3600) / 60);
-      const s = secs % 60;
-      await interaction.reply(`Uptime: **${h}h ${m}m ${s}s**`);
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('botinfo')
-      .setDescription('Show bot version, guild count, and command count'),
-    async execute(interaction) {
-      const client = interaction.client;
-      await interaction.reply(
-        `TitanBot **v${pkg.version}** | Servers: **${client.guilds.cache.size}** | Commands: **${client.commands.size}**`
-      );
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('help')
-      .setDescription('List all available commands'),
-    async execute(interaction) {
-      const names = [...interaction.client.commands.keys()].map((n) => `\`/${n}\``).join(', ');
-      await interaction.reply({
-        content: `**Available Commands (${interaction.client.commands.size}):**\n${names}`,
-        ephemeral: true,
-      });
     },
   },
   {
@@ -86,6 +288,8 @@ const BUILTIN_COMMANDS = [
       if (!guild) {
         return interaction.reply({ content: 'This command can only be used inside a server.', ephemeral: true });
       }
+
+      await guild.members.fetch().catch(() => null);
 
       const embed = new EmbedBuilder()
         .setTitle(guild.name)
@@ -108,8 +312,8 @@ const BUILTIN_COMMANDS = [
     data: new SlashCommandBuilder()
       .setName('userinfo')
       .setDescription('Inspect a user or member in this server')
-      .addUserOption((opt) =>
-        opt.setName('target').setDescription('User to inspect').setRequired(false)
+      .addUserOption((option) =>
+        option.setName('target').setDescription('User to inspect').setRequired(false)
       ),
     async execute(interaction) {
       const targetUser = interaction.options.getUser('target') ?? interaction.user;
@@ -132,12 +336,21 @@ const BUILTIN_COMMANDS = [
         .addFields(
           { name: 'User ID', value: targetUser.id, inline: true },
           { name: 'Bot Account', value: targetUser.bot ? 'Yes' : 'No', inline: true },
-          { name: 'Account Created', value: `<t:${Math.floor(targetUser.createdTimestamp / 1000)}:R>`, inline: false }
+          {
+            name: 'Account Created',
+            value: `<t:${Math.floor(targetUser.createdTimestamp / 1000)}:R>`,
+            inline: false,
+          }
         );
 
       if (member?.joinedTimestamp) {
-        embed.addFields({ name: 'Joined Server', value: `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>`, inline: false });
+        embed.addFields({
+          name: 'Joined Server',
+          value: `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>`,
+          inline: false,
+        });
       }
+
       if (roles.length > 0) {
         embed.addFields({ name: 'Roles', value: roles.join(', '), inline: false });
       }
@@ -147,36 +360,23 @@ const BUILTIN_COMMANDS = [
   },
   {
     data: new SlashCommandBuilder()
-      .setName('avatar')
-      .setDescription('Display a user avatar in full resolution')
-      .addUserOption((opt) =>
-        opt.setName('target').setDescription('User whose avatar to show').setRequired(false)
-      ),
-    async execute(interaction) {
-      const targetUser = interaction.options.getUser('target') ?? interaction.user;
-      await interaction.reply(targetUser.displayAvatarURL({ size: 1024 }));
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('membercount')
-      .setDescription('Show total members in the server'),
-    async execute(interaction) {
-      if (!interaction.guild) {
-        return interaction.reply({ content: 'This command can only be used inside a server.', ephemeral: true });
-      }
-      await interaction.reply(`Members in this server: **${interaction.guild.memberCount}**`);
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
       .setName('poll')
       .setDescription('Create a quick poll with 2 to 4 options')
-      .addStringOption((opt) => opt.setName('question').setDescription('Poll question').setRequired(true))
-      .addStringOption((opt) => opt.setName('option1').setDescription('Option 1').setRequired(true))
-      .addStringOption((opt) => opt.setName('option2').setDescription('Option 2').setRequired(true))
-      .addStringOption((opt) => opt.setName('option3').setDescription('Option 3').setRequired(false))
-      .addStringOption((opt) => opt.setName('option4').setDescription('Option 4').setRequired(false)),
+      .addStringOption((opt) =>
+        opt.setName('question').setDescription('Poll question').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('option1').setDescription('Option 1').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('option2').setDescription('Option 2').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('option3').setDescription('Option 3').setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt.setName('option4').setDescription('Option 4').setRequired(false)
+      ),
     async execute(interaction) {
       const question = interaction.options.getString('question', true);
       const choices = [
@@ -186,14 +386,19 @@ const BUILTIN_COMMANDS = [
         interaction.options.getString('option4'),
       ].filter(Boolean);
 
+      const description = choices
+        .map((choice, idx) => `${POLL_EMOJIS[idx]} ${choice}`)
+        .join('\n\n');
+
       const embed = new EmbedBuilder()
         .setTitle(`📊 ${question}`)
-        .setDescription(choices.map((c, i) => `${POLL_EMOJIS[i]} ${c}`).join('\n\n'))
+        .setDescription(description)
         .setColor(0xfee75c)
         .setFooter({ text: `Asked by ${interaction.user.tag}` })
         .setTimestamp();
 
       const message = await interaction.reply({ embeds: [embed], fetchReply: true });
+
       for (let i = 0; i < choices.length; i += 1) {
         await message.react(POLL_EMOJIS[i]).catch(() => null);
       }
@@ -215,37 +420,17 @@ const BUILTIN_COMMANDS = [
     async execute(interaction) {
       const channel = interaction.channel;
       if (!channel || !('bulkDelete' in channel)) {
-        return interaction.reply({ content: 'Cannot bulk delete messages in this channel type.', ephemeral: true });
+        return interaction.reply({
+          content: 'Cannot bulk delete messages in this channel type.',
+          ephemeral: true,
+        });
       }
 
       const amount = interaction.options.getInteger('amount', true);
       const deleted = await channel.bulkDelete(amount, true);
-      await interaction.reply({ content: `Deleted **${deleted.size}** message(s).`, ephemeral: true });
-    },
-  },
-  {
-    data: new SlashCommandBuilder()
-      .setName('slowmode')
-      .setDescription('Set slowmode delay in seconds for this channel')
-      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
-      .addIntegerOption((opt) =>
-        opt
-          .setName('seconds')
-          .setDescription('Delay in seconds (0 to disable, max 21600)')
-          .setMinValue(0)
-          .setMaxValue(21600)
-          .setRequired(true)
-      ),
-    async execute(interaction) {
-      const channel = interaction.channel;
-      if (!channel || !('setRateLimitPerUser' in channel)) {
-        return interaction.reply({ content: 'Cannot set slowmode in this channel type.', ephemeral: true });
-      }
 
-      const seconds = interaction.options.getInteger('seconds', true);
-      await channel.setRateLimitPerUser(seconds, `Set by ${interaction.user.tag}`);
       await interaction.reply({
-        content: seconds === 0 ? 'Slowmode disabled.' : `Slowmode set to **${seconds}s**.`,
+        content: `Deleted **${deleted.size}** message(s).`,
         ephemeral: true,
       });
     },
@@ -280,14 +465,23 @@ const BUILTIN_COMMANDS = [
       try {
         if (scope === 'username') {
           if (newName.length < 2) {
-            return interaction.reply({ content: 'Global usernames must be at least 2 characters long.', ephemeral: true });
+            return interaction.reply({
+              content: 'Global usernames must be at least 2 characters long.',
+              ephemeral: true,
+            });
           }
           await interaction.client.user.setUsername(newName);
-          return interaction.reply({ content: `Updated global bot username to **${newName}**.`, ephemeral: true });
+          return interaction.reply({
+            content: `Updated global bot username to **${newName}**.`,
+            ephemeral: true,
+          });
         }
 
         if (!interaction.guild) {
-          return interaction.reply({ content: 'Server nicknames can only be changed inside a server.', ephemeral: true });
+          return interaction.reply({
+            content: 'Server nicknames can only be changed inside a server.',
+            ephemeral: true,
+          });
         }
 
         const me = interaction.guild.members.me ?? (await interaction.guild.members.fetchMe());
@@ -301,11 +495,98 @@ const BUILTIN_COMMANDS = [
           ephemeral: true,
         });
       } catch (error) {
-        return interaction.reply({ content: `Could not change the bot name: \`${error.message}\``, ephemeral: true });
+        return interaction.reply({
+          content: `Could not change the bot name: \`${error.message}\``,
+          ephemeral: true,
+        });
       }
     },
   },
+  ticketPanelCommand,
 ];
+
+const REAL_COMMAND_WORDS = [
+  'hello', 'bye', 'ping', 'uptime', 'stats', 'info', 'help', 'invite', 'support', 'version',
+  'dice', 'flip', 'roll', 'eightball', 'rps', 'trivia', 'riddle', 'joke', 'fact', 'quote',
+  'compliment', 'roastlight', 'motivate', 'fortune', 'horoscope', 'wouldyourather', 'truthordare', 'story', 'poem', 'haiku',
+  'calc', 'math', 'percent', 'random', 'pick', 'shuffle', 'reverse', 'upper', 'lower', 'title',
+  'length', 'words', 'vowels', 'consonants', 'anagram', 'palindrome', 'base64', 'hex', 'binary', 'morse',
+  'ctof', 'ftoc', 'kmtomi', 'mitokm', 'kgtolb', 'lbtokg', 'cmtoin', 'intocm', 'hours', 'days',
+  'avatar', 'banner', 'server', 'user', 'role', 'channel', 'emojis', 'stickers', 'boosts', 'members',
+  'bots', 'online', 'oldest', 'newest', 'permissions', 'id', 'now', 'unix', 'countdown', 'timer',
+  'note', 'todo', 'reminder', 'poll', 'vote', 'announce', 'embed', 'say', 'echo', 'clap',
+  'mock', 'zalgo', 'piglatin', 'acronym', 'define', 'synonym', 'antonym', 'tip', 'challenge', 'summary',
+];
+
+function createRealWordCommands(count = 100) {
+  const words = REAL_COMMAND_WORDS.slice(0, count);
+
+  return words.map((name, index) => ({
+    data: new SlashCommandBuilder()
+      .setName(name)
+      .setDescription(`Run the /${name} command (#${index + 1})`)
+      .addStringOption((opt) =>
+        opt
+          .setName('input')
+          .setDescription(`Optional input for /${name}`)
+          .setRequired(false)
+      ),
+    async execute(interaction) {
+      const input = interaction.options.getString('input')?.trim() || '';
+
+      switch (name) {
+        case 'hello':
+          return interaction.reply(`Hello, ${interaction.user.username}!`);
+        case 'bye':
+          return interaction.reply(`See you around, ${interaction.user.username}!`);
+        case 'flip':
+          return interaction.reply(`Flipped a coin: **${Math.random() < 0.5 ? 'Heads' : 'Tails'}**`);
+        case 'dice':
+        case 'roll': {
+          const sides = Math.max(2, Number(input) || 6);
+          const result = Math.floor(Math.random() * sides) + 1;
+          return interaction.reply(`Rolled a **${result}** on a ${sides}-sided die.`);
+        }
+        case 'eightball': {
+          const answers = [
+            'It is certain.',
+            'Ask again later.',
+            'Most likely.',
+            'My sources say no.',
+            'Outlook good.',
+            'Cannot predict now.',
+          ];
+          return interaction.reply(answers[Math.floor(Math.random() * answers.length)]);
+        }
+        case 'pick': {
+          const items = input.split(',').map((s) => s.trim()).filter(Boolean);
+          if (items.length < 2) {
+            return interaction.reply('Give me at least two comma-separated choices in `input` (e.g., `pizza, tacos`).');
+          }
+          return interaction.reply(`I pick: **${items[Math.floor(Math.random() * items.length)]}**`);
+        }
+        case 'reverse':
+          return interaction.reply(input ? [...input].reverse().join('') : 'Provide text in `input` to reverse.');
+        case 'upper':
+          return interaction.reply(input ? input.toUpperCase() : 'Provide text in `input`.');
+        case 'lower':
+          return interaction.reply(input ? input.toLowerCase() : 'Provide text in `input`.');
+        case 'words': {
+          const countWords = input ? input.split(/\s+/).length : 0;
+          return interaction.reply(`Word count: **${countWords}**`);
+        }
+        default:
+          return interaction.reply(
+            input
+              ? `**/${name}** ran with input: \`${input}\``
+              : `**/${name}** is active and ready.`
+          );
+      }
+    },
+  }));
+}
+
+const BUILTIN_COMMANDS = [...BASE_COMMANDS, ...createRealWordCommands(100)];
 
 class TitanBot extends Client {
   constructor() {
@@ -382,6 +663,14 @@ class TitanBot extends Client {
       startupLog('Logging into Discord...');
       await this.login(this.config.bot.token);
       startupLog('Discord login successful');
+
+      this.on('interactionCreate', async (interaction) => {
+        if (interaction.isButton()) {
+          await handleTicketButton(interaction).catch((err) => {
+            logger.error('Ticket button error:', err);
+          });
+        }
+      });
 
       startupLog('Registering slash commands globally...');
       await this.registerCommands();
